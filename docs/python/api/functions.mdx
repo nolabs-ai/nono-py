@@ -387,6 +387,9 @@ After the runner has killed the calling process, it must do these steps:
 - The supervisor finds descendants with `sandbox_check`, a private macOS
   interface. If a macOS release changes it, `sandboxed_exec()` raises an error
   before the command runs.
+- macOS gives some programs a sandbox of their own when they start. It is not tested
+  whether the supervisor still finds such a program. If it does not, the program can
+  survive although the cleanup reports success.
 - If the supervisor itself is killed or suspended, the caller tries once to stop
   the command, and raises `RuntimeError` that states whether processes remain. If
   the caller is also dead, processes can remain. A command can do this to its
