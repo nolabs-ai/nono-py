@@ -367,3 +367,42 @@ impl From<LifecycleError> for SupervisorError {
         Self::Failed(error.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::{lifecycle::LifecycleStatus, protocol::ProcessIdentity};
+
+    #[test]
+    fn an_incomplete_cleanup_is_written_as_failed() {
+        let dir = std::env::temp_dir().join(format!("nono-result-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let supervisor = ProcessIdentity {
+            pid: 10,
+            unique_id: 10,
+            start_sec: 1,
+            start_usec: 2,
+        };
+        let id = "00000000000000000000000000000001";
+        let mut status = Some(LifecycleWriter::claim(&dir, id, supervisor).unwrap());
+        let finished = SupervisorMessage::Finished {
+            exit_code: Some(0),
+            cleanup: CleanupOutcome::Incomplete {
+                remaining: vec![71, 72],
+            },
+            error: Some("injected".into()),
+        };
+        write_result(&mut status, &finished).unwrap();
+        let written = fs::read(dir.join(STATUS_FILE)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let written: LifecycleStatus = serde_json::from_slice(&written).unwrap();
+        assert_eq!(written.state, LifecycleState::Failed);
+        let error = written.error.unwrap();
+        for part in ["71", "72", "injected"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+}
