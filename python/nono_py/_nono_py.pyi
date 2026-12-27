@@ -496,8 +496,13 @@ def sandboxed_exec(
     uid: int | None = None,
     gid: int | None = None,
     enforcement_mode: str = "auto",
+    lifecycle_dir: str | None = None,
 ) -> ExecResult:
     """Execute a command in a sandboxed child process.
+
+    On macOS 14 or later, a supervisor process owns the command. It stops every
+    descendant when the command exits, when the timeout expires, and when the
+    calling process dies.
 
     Args:
         caps: Capability set defining the child's permitted operations
@@ -536,15 +541,23 @@ def sandboxed_exec(
             "seccomp" layers a static filter under Landlock to deny UDP,
             raw/non-IP sockets, and io_uring; "landlock" requests Landlock
             only. "landlock"/"seccomp" are Linux-only.
+        lifecycle_dir: macOS only. An existing directory, private to the current
+            user and to this execution, where the supervisor writes status.json.
+            Another process can read there whether cleanup succeeded after the
+            caller died. The command must not be able to write in it or move it.
 
     Returns:
         ExecResult with stdout, stderr, and exit_code
 
     Raises:
-        RuntimeError: If fork fails or command cannot be executed
-        ValueError: If command is empty, timeout is negative,
+        RuntimeError: If fork fails or command cannot be executed. On macOS also
+            if a descendant could not be stopped, if the output is incomplete, if
+            status.json exists or is not protected by the sandbox, or before
+            macOS 14
+        ValueError: If command is empty, timeout is negative or not finite,
             max_processes/max_cpu_seconds/max_open_files is zero, uid/gid is zero
-            or set on an unsupported platform, or enforcement_mode is invalid
+            or set on an unsupported platform, lifecycle_dir is set on Linux or is
+            not a private directory, or enforcement_mode is invalid
     """
     ...
 

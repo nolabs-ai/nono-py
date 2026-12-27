@@ -7,6 +7,7 @@ authors = ["Luke Hinds <luke@nolabs.ai>"]
 license = "Apache-2.0"
 description = "Python bindings for nono capability-based sandboxing library"
 publish = false
+build = "build.rs"
 
 [lib]
 name = "_nono_py"
@@ -15,11 +16,22 @@ name = "_nono_py"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-nono = "=0.74.0"
-nono-proxy = "=0.74.0"
+nono = { workspace = true }
+nono-proxy = { workspace = true }
 pyo3 = { version = "0.29", features = ["extension-module"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nono-py-exec = { path = "crates/nono-py-exec" }
+
+[workspace]
+members = [".", "crates/nono-py-exec"]
+default-members = [".", "crates/nono-py-exec"]
+
+[workspace.dependencies]
+nono = "=0.74.0"
+nono-proxy = "=0.74.0"

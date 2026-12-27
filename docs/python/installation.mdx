@@ -7,6 +7,7 @@ description: Install the nono Python SDK
 
 - Python 3.10 or higher
 - Linux (kernel 5.13+ with Landlock) or macOS (10.5+)
+- macOS 14 or later for `sandboxed_exec()`
 
 ## Install from PyPI
 
@@ -135,7 +136,8 @@ If using a virtual environment, make sure it's activated.
 If `is_supported()` returns `False`:
 
 - **Linux**: Check your kernel version (`uname -r`). Landlock requires 5.13+.
-- **macOS**: Should work on any recent version.
+- **macOS**: Should work on any recent version. `sandboxed_exec()` requires
+  macOS 14 or later.
 - **Windows**: Not supported.
 
 ### Build Errors

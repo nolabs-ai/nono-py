@@ -194,6 +194,7 @@ sandboxed_exec(
     inherit_env: bool = False,
     max_processes: int | None = None,
     enforcement_mode: str = "auto",
+    lifecycle_dir: str | None = None,
 ) -> ExecResult
 ```
 
@@ -213,8 +214,10 @@ unsandboxed. The child receives only the capabilities in `caps`.
 </ParamField>
 
 <ParamField path="timeout_secs" type="float | None">
-  Maximum runtime in seconds. On timeout, `sandboxed_exec()` kills the
-  sandboxed command's process group and returns exit code `124`.
+  Maximum runtime in seconds. The value must be finite. On timeout,
+  `sandboxed_exec()` returns exit code `124`. On Linux it kills the command's
+  process group. On macOS it stops [every descendant](#macos-command-lifecycle),
+  and it raises `RuntimeError` instead if that fails or the output is incomplete.
 </ParamField>
 
 <ParamField path="env" type="list[tuple[str, str]] | None">
@@ -239,11 +242,27 @@ unsandboxed. The child receives only the capabilities in `caps`.
   restricted policies. `"landlock"` explicitly selects Landlock only.
 </ParamField>
 
+<ParamField path="lifecycle_dir" type="str | None">
+  macOS only. A private directory where the supervisor writes `status.json`. It
+  must belong to you, and neither its mode nor an access control list may let
+  another user write in it. See
+  [Cleanup status for another process](#cleanup-status-for-another-process).
+</ParamField>
+
 **Returns:** `ExecResult` with `stdout`, `stderr`, and `exit_code`.
 
 **Raises:**
-- `RuntimeError` - Fork failed, sandbox setup failed, or command could not be executed
-- `ValueError` - Command is empty, timeout is negative, or `max_processes` is zero
+- `RuntimeError` - The command could not be started or supervised. On macOS also:
+  a descendant could not be stopped, the output is incomplete, `status.json`
+  already exists, the sandbox does not protect it, or the system is older than
+  macOS 14
+- `ValueError` - Command is empty, timeout is negative or not finite,
+  `max_processes` is zero, or `lifecycle_dir` does not exist, is not private, or
+  is writable by the command
+
+Some failures return an exit code and a message in `stderr` instead: `126` when
+the sandbox, a limit, or `cwd` could not be applied, and `127` when the program
+could not be executed.
 
 ### Example
 
@@ -284,6 +303,106 @@ result = sandboxed_exec(
 
 Use cgroup `pids.max`, containers, or microVMs for reliable per-execution fork
 limits.
+
+### macOS Command Lifecycle
+
+On macOS 14 or later, `sandboxed_exec()` starts the command through a small
+supervisor process that is part of the wheel. The supervisor stops the command
+and every descendant when one of these events occurs:
+
+- The command exits.
+- The timeout expires.
+- The calling process exits, also after `SIGKILL`.
+
+This includes descendants that call `setsid` or that no longer have their
+original parent. `sandboxed_exec()` returns after they have stopped.
+
+#### Changes from earlier versions
+
+- Background processes that remain when the command exits are now stopped.
+- `sandboxed_exec()` raises `RuntimeError` on macOS 13 and earlier.
+- The command has no controlling terminal. It still inherits standard input.
+- Incomplete cleanup or incomplete output raises `RuntimeError`.
+
+#### Cleanup status for another process
+
+If the calling process dies, it cannot report whether cleanup succeeded. A
+process that outlives it, such as a test runner that kills its worker, can read
+the result from `lifecycle_dir`:
+
+```python
+result = sandboxed_exec(caps, ["python", "agent.py"], lifecycle_dir="/path/to/status")
+```
+
+The directory must exist, belong to the current user, and not be writable by its
+group or by others. Use a new directory for each execution. `caps` must not let
+the command write there, or move the directory or any of its parents, or change
+their permissions, because the command could then report its own cleanup.
+
+Each parent directory must belong to the current user or to root, and must not be
+writable by its group or by others unless it has the sticky bit, as `/tmp` does.
+Otherwise another user could put a different directory in its place, so
+`sandboxed_exec()` raises `ValueError`. It also rejects a path that contains `..` or
+a symbolic link, except for the links of macOS itself into `/private`: `/tmp`,
+`/var`, and `/etc`. Pass `os.path.realpath(directory)`, and use the same path in
+the runner.
+
+The supervisor replaces `status.json` in one step at each change:
+
+```json
+{
+  "version": 1,
+  "execution_id": "5f0c6a1e9b7d4c23a8e1f0d2b4c69788",
+  "state": "running",
+  "supervisor": {"pid": 4101, "unique_id": 90211, "start_sec": 1766700000, "start_usec": 1200},
+  "child": {"pid": 4102, "unique_id": 90212, "start_sec": 1766700000, "start_usec": 5400},
+  "error": null
+}
+```
+
+| State | Meaning |
+| --- | --- |
+| `starting` | The command has not started. `child` is `null`. |
+| `running` | The command can run. |
+| `cleaning` | The supervisor is stopping the remaining processes. |
+| `succeeded` | No live process of the command remains. This is not the command's own result, and a command that never started also ends here. |
+| `failed` | Processes may remain. `error` contains the reason. |
+
+After the runner has killed the calling process, it must do these steps:
+
+1. Create `status.json` with exclusive creation (`open(path, "x")`). If this
+   succeeds, no command has started, and none can start later.
+2. If the file exists, wait for `succeeded` or `failed`, but only until a deadline.
+   Cleanup normally takes less than five seconds.
+3. Treat the cleanup as failed in each of these cases:
+   - The deadline expires.
+   - The file is malformed, or its `version` is not `1`.
+   - The state is not final, and the `supervisor` process is no longer alive.
+     Compare the start time as well as the PID, because macOS reuses PIDs.
+
+#### Limits
+
+- Work that another process starts for the command can survive, for example a
+  `launchd` job or an application opened through Launch Services.
+- The supervisor finds descendants with `sandbox_check`, a private macOS
+  interface. If a macOS release changes it, `sandboxed_exec()` raises an error
+  before the command runs.
+- macOS gives some programs a sandbox of their own when they start. It is not tested
+  whether the supervisor still finds such a program. If it does not, the program can
+  survive although the cleanup reports success.
+- If the supervisor itself is killed or suspended, the caller tries once to stop
+  the command, and raises `RuntimeError` that states whether processes remain. If
+  the caller is also dead, processes can remain. A command can do this to its
+  supervisor only when `caps` permits signals to processes outside the sandbox.
+- If other processes of the user exit so quickly that the supervisor cannot
+  complete one check, it reports a failed cleanup, although nothing may remain.
+- If a process outside the command holds its output open, `sandboxed_exec()`
+  raises `RuntimeError` after two seconds instead of waiting.
+- All processes must belong to the same user as the caller.
+- If a program with several threads forks without starting a new program, a
+  `sandboxed_exec()` call in the forked process can wait forever. With
+  `multiprocessing`, use the `spawn` start method, which is the default on macOS.
+- CI tests macOS 15 and later. macOS 14 is supported but not tested there.
 
 ### Linux Static Seccomp Baseline
 

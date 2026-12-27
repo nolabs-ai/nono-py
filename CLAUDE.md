@@ -20,6 +20,7 @@ uv run maturin develop --release # Build native module (release mode)
 uv run pytest tests/ -v                        # All tests
 uv run pytest tests/test_capability_set.py -v   # Single file
 uv run pytest tests/test_query.py::TestQueryContextPathQueries -v  # Single class
+cargo test -p nono-py-exec                     # macOS supervisor (most tests need macOS)
 ```
 
 ## Linting & Formatting
@@ -40,6 +41,12 @@ uv run ty check python/                     # Type check (ty)
 ### Binding Layer
 
 `src/lib.rs` is the main Rust source file. It wraps the `nono` crate's types using PyO3 `#[pyclass]`/`#[pymethods]` macros. Each Python class holds an inner Rust type (e.g., `CapabilitySet` wraps `RustCapabilitySet`). Rust `NonoError` variants map to Python exceptions: `FileNotFoundError`, `ValueError`, `OSError`, `RuntimeError`, `PermissionError`. Additional bindings live in `src/proxy.rs` (network proxy), `src/undo.rs` (snapshots), `src/policy.rs` (policy resolution), and `src/sandboxed_exec.rs`.
+
+### macOS Command Supervisor
+
+On macOS, `sandboxed_exec()` does not fork the Python process. `src/darwin_exec.rs` sends a request to `nono-py-supervisor`, a separate executable from the `crates/nono-py-exec` crate. The supervisor forks the command, applies Seatbelt, and stops the descendants on exit, timeout, or caller death. It reports a failure when it cannot confirm that none remain. It must never start a thread, because it forks. Linux keeps the fork path in `src/sandboxed_exec.rs`.
+
+`build.rs` builds the supervisor into `OUT_DIR` on macOS, and maturin copies it to `nono_py/_bin/`.
 
 ### Python Package
 

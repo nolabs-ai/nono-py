@@ -14,6 +14,7 @@ target/
 Cargo.lock
 
 # Maturin artifacts
+python/nono_py/_bin/
 *.so
 *.dylib
 *.pyd

@@ -393,12 +393,12 @@ class TestSandboxedExec:
                 ),
             ],
             cwd=str(temp_dir),
-            timeout_secs=0.5,
+            timeout_secs=2.0,
         )
         elapsed = time.monotonic() - started_at
 
         assert result.exit_code == 124
-        assert elapsed < 5.0
+        assert elapsed < 7.0
 
         child_pids = [int(line) for line in pid_file.read_text().splitlines()]
         assert len(child_pids) == 2

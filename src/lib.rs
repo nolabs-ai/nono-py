@@ -75,6 +75,8 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+mod darwin_exec;
 mod diagnostic;
 mod policy;
 mod proxy;

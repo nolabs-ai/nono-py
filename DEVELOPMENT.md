@@ -36,7 +36,7 @@ nono-py/
 The nono-py bindings depend on the `nono` and `nono-proxy` Rust libraries. By default, `Cargo.toml` pulls them from crates.io:
 
 ```toml
-[dependencies]
+[workspace.dependencies]
 nono = "0.55.0"
 nono-proxy = "0.55.0"
 ```
@@ -44,7 +44,7 @@ nono-proxy = "0.55.0"
 For local development against an unreleased nono, override with a path dependency:
 
 ```toml
-[dependencies]
+[workspace.dependencies]
 nono = { path = "../nono/crates/nono" }
 nono-proxy = { path = "../nono/crates/nono-proxy" }
 ```
@@ -66,7 +66,7 @@ For local development with path dependencies, arrange your directories like this
 
 ### Adjusting the Path
 
-If your nono repository is in a different location, update `Cargo.toml`:
+If your nono repository is in a different location, update `[workspace.dependencies]` in `Cargo.toml`:
 
 ```toml
 # Relative path (recommended for local dev)
@@ -226,7 +226,7 @@ uv run ty check python/
 
 ```toml
 # Cargo.toml
-[dependencies]
+[workspace.dependencies]
 nono = { path = "../nono/crates/nono" }
 nono-proxy = { path = "../nono/crates/nono-proxy" }
 ```
@@ -237,7 +237,7 @@ nono-proxy = { path = "../nono/crates/nono-proxy" }
 
 ```toml
 # Cargo.toml
-[dependencies]
+[workspace.dependencies]
 nono = "0.55.0"
 nono-proxy = "0.55.0"
 ```

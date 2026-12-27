@@ -109,6 +109,67 @@ jobs:
           source .venv/bin/activate
           pytest tests/ -v
 
+      - name: Run Rust tests
+        if: matrix.python-version == '3.13'
+        run: cargo test -p nono-py-exec
+
+      - name: Run clippy on the macOS code
+        if: runner.os == 'macOS' && matrix.python-version == '3.13'
+        run: |
+          rustup component add clippy
+          cargo clippy -p nono-py-exec --all-targets -- -D warnings
+
+  macos-packaging:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: package-${{ matrix.os }}
+
+      - name: Build the wheel and the sdist after a develop build
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin
+          # The copy that this leaves in the source tree must not reach the packages.
+          maturin develop
+          maturin build --release --out "$RUNNER_TEMP/packages/wheel"
+          maturin sdist --out "$RUNNER_TEMP/packages/sdist"
+
+      - name: Install each package and run a command
+        run: |
+          cd "$RUNNER_TEMP"
+          for package in packages/wheel/*.whl packages/sdist/*.tar.gz; do
+            rm -rf venv
+            python -m venv venv
+            venv/bin/pip install pytest "$package"
+            supervisor=$(venv/bin/python -c "import nono_py, pathlib; print(pathlib.Path(nono_py.__file__).parent / '_bin/nono-py-supervisor')")
+            test "$(lipo -archs "$supervisor")" = "${{ matrix.arch }}"
+            venv/bin/python -m pytest -v \
+              "$GITHUB_WORKSPACE/tests/test_supervisor_packaging.py" \
+              "$GITHUB_WORKSPACE/tests/test_darwin_lifecycle.py"
+          done
+
   typecheck:
     name: Type Check
     runs-on: ubuntu-latest

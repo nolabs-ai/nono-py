@@ -1,11 +1,13 @@
 //! Sandboxed command execution via fork + sandbox + exec.
 //!
-//! Provides `sandboxed_exec()` which forks the current process, applies
+//! On Linux, `sandboxed_exec()` forks the current process, applies
 //! OS-level sandbox restrictions in the child, then exec's a command.
+//! On macOS, a supervisor process does this (see `darwin_exec`).
 //! The parent captures stdout/stderr and waits for exit. The calling
 //! process remains unsandboxed and can call this repeatedly.
 
 use crate::CapabilitySet;
+#[cfg(target_os = "linux")]
 use nono::Sandbox;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -13,18 +15,22 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::io::{Read, Result as IoResult};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 /// Which OS enforcement mechanism `sandboxed_exec` applies in the child.
@@ -88,6 +94,7 @@ fn resolve_ids(uid: Option<u32>, gid: Option<u32>) -> Result<ResolvedIds, String
 }
 
 /// Clamp a u64 resource-limit value into the platform's `rlim_t`.
+#[cfg(target_os = "linux")]
 fn clamp_rlim(value: u64) -> libc::rlim_t {
     #[cfg(target_pointer_width = "64")]
     {
@@ -104,10 +111,12 @@ fn clamp_rlim(value: u64) -> libc::rlim_t {
 /// take the `libc::RLIMIT_*` constants directly, with no cast at the call sites.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 type RlimitResource = libc::c_uint;
+#[cfg(target_os = "linux")]
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 type RlimitResource = libc::c_int;
 
 /// Apply a single `setrlimit` cap (soft == hard) before exec.
+#[cfg(target_os = "linux")]
 fn set_rlimit(resource: RlimitResource, value: u64) -> IoResult<()> {
     let rlim = clamp_rlim(value);
     let limit = libc::rlimit {
@@ -127,6 +136,7 @@ fn set_rlimit(resource: RlimitResource, value: u64) -> IoResult<()> {
 /// Write a diagnostic to stderr and exit the child with code 126. Never returns.
 ///
 /// Used only after fork, where returning a `PyErr` to the parent is impossible.
+#[cfg(target_os = "linux")]
 fn child_die(detail: &str) -> ! {
     let msg = detail.as_bytes();
     // SAFETY: write() to STDERR and _exit() are valid in the forked child.
@@ -157,6 +167,23 @@ pub struct ExecResult {
     session_report: nono::SessionDiagnosticReport,
 }
 
+impl ExecResult {
+    pub(crate) fn new(exit_code: i32, stdout: Vec<u8>, stderr: Vec<u8>, ctx: &ForkContext) -> Self {
+        let session_report = crate::diagnostic::build_session_report_from_exec(
+            exit_code,
+            &stderr,
+            ctx.cwd.as_deref(),
+            &ctx.caps,
+        );
+        Self {
+            stdout,
+            stderr,
+            exit_code,
+            session_report,
+        }
+    }
+}
+
 #[pymethods]
 impl ExecResult {
     fn __repr__(&self) -> String {
@@ -185,19 +212,21 @@ impl ExecResult {
 }
 
 /// Pre-fork data prepared in the parent (where allocation is safe).
-struct ForkContext {
-    caps: nono::CapabilitySet,
-    program_c: CString,
-    argv_c: Vec<CString>,
-    env_c: Vec<CString>,
-    cwd_c: Option<CString>,
-    cwd: Option<PathBuf>,
-    timeout_secs: Option<f64>,
-    max_processes: Option<u64>,
-    max_cpu_seconds: Option<u64>,
-    max_file_size_bytes: Option<u64>,
-    max_open_files: Option<u64>,
+pub(crate) struct ForkContext {
+    pub(crate) caps: nono::CapabilitySet,
+    pub(crate) program_c: CString,
+    pub(crate) argv_c: Vec<CString>,
+    pub(crate) env_c: Vec<CString>,
+    pub(crate) cwd_c: Option<CString>,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) timeout_secs: Option<f64>,
+    pub(crate) max_processes: Option<u64>,
+    pub(crate) max_cpu_seconds: Option<u64>,
+    pub(crate) max_file_size_bytes: Option<u64>,
+    pub(crate) max_open_files: Option<u64>,
+    #[cfg(target_os = "linux")]
     uid: Option<u32>,
+    #[cfg(target_os = "linux")]
     gid: Option<u32>,
     #[cfg(target_os = "linux")]
     enforcement_mode: EnforcementMode,
@@ -212,6 +241,7 @@ struct ForkContext {
 }
 
 /// Pipe file descriptors for stdout or stderr.
+#[cfg(target_os = "linux")]
 struct PipeFds {
     read_fd: i32,
     write_fd: i32,
@@ -299,9 +329,13 @@ const HANDSHAKE_ACK: u8 = 0xa7;
 
 /// Execute a command in a sandboxed child process.
 ///
-/// Forks the current process, applies capability-based sandbox restrictions
+/// Creates a child process, applies capability-based sandbox restrictions
 /// (Landlock on Linux, Seatbelt on macOS) in the child, then exec's the
 /// command. The parent captures stdout/stderr via pipes and waits for exit.
+///
+/// On macOS 14 or later, a supervisor process owns the command. It stops every
+/// descendant when the command exits, when the timeout expires, and when the
+/// calling process dies.
 ///
 /// The calling process remains unsandboxed and can call this repeatedly
 /// with different capabilities.
@@ -346,18 +380,25 @@ const HANDSHAKE_ACK: u8 = 0xa7;
 ///         baseline under Landlock to deny UDP, raw/non-IP sockets, and
 ///         io_uring; "landlock" requests Landlock only. "landlock"/"seccomp"
 ///         are Linux-only.
+///     lifecycle_dir: macOS only. An existing directory, private to the current
+///         user and to this execution, where the supervisor writes status.json.
+///         Another process can read there whether cleanup succeeded after the
+///         caller died. The command must not be able to write in it or move it.
 ///
 /// Returns:
 ///     ExecResult with stdout, stderr, and exit_code
 ///
 /// Raises:
 ///     RuntimeError: If fork fails, sandbox cannot be applied, or the
-///         command cannot be executed
-///     ValueError: If the command list is empty, timeout is negative,
-///         max_processes/max_cpu_seconds/max_open_files is zero, uid/gid is
-///         set on an unsupported platform, or enforcement_mode is invalid
+///         command cannot be executed. On macOS also if a descendant could not
+///         be stopped, if the output is incomplete, if status.json exists or is
+///         not protected by the sandbox, or before macOS 14
+///     ValueError: If the command list is empty, timeout is negative or not
+///         finite, max_processes/max_cpu_seconds/max_open_files is zero, uid/gid
+///         or lifecycle_dir is set on an unsupported platform, lifecycle_dir is
+///         not a private directory, or enforcement_mode is invalid
 #[pyfunction]
-#[pyo3(signature = (caps, command, cwd=None, timeout_secs=None, env=None, inherit_env=false, max_processes=None, max_cpu_seconds=None, max_file_size_bytes=None, max_open_files=None, uid=None, gid=None, enforcement_mode="auto"))]
+#[pyo3(signature = (caps, command, cwd=None, timeout_secs=None, env=None, inherit_env=false, max_processes=None, max_cpu_seconds=None, max_file_size_bytes=None, max_open_files=None, uid=None, gid=None, enforcement_mode="auto", lifecycle_dir=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn sandboxed_exec(
     py: Python<'_>,
@@ -374,6 +415,7 @@ pub fn sandboxed_exec(
     uid: Option<u32>,
     gid: Option<u32>,
     enforcement_mode: &str,
+    lifecycle_dir: Option<&str>,
 ) -> PyResult<ExecResult> {
     if command.is_empty() {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -390,6 +432,11 @@ pub fn sandboxed_exec(
             "timeout_secs must be non-negative, got {}",
             t
         )));
+    }
+    if timeout_secs.is_some_and(f64::is_infinite) {
+        return Err(PyValueError::new_err(
+            "timeout_secs must be finite; use None for no limit",
+        ));
     }
 
     if let Some(limit) = max_processes
@@ -449,7 +496,15 @@ pub fn sandboxed_exec(
         ));
     }
 
+    #[cfg(not(target_os = "macos"))]
+    if lifecycle_dir.is_some() {
+        return Err(PyValueError::new_err(
+            "lifecycle_dir is only available on macOS",
+        ));
+    }
+
     // Prepare all data before fork (allocation-safe zone)
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut ctx = prepare_fork_context(
         &caps.inner,
         &command,
@@ -466,21 +521,27 @@ pub fn sandboxed_exec(
         enforcement_mode,
     )?;
 
+    #[cfg(target_os = "macos")]
+    return crate::darwin_exec::execute(py, &ctx, lifecycle_dir);
+
     #[cfg(target_os = "linux")]
-    prepare_linux_proxy_bootstrap(&mut ctx)?;
+    fork_and_execute(py, &mut ctx)
+}
+
+#[cfg(target_os = "linux")]
+fn fork_and_execute(py: Python<'_>, ctx: &mut ForkContext) -> PyResult<ExecResult> {
+    prepare_linux_proxy_bootstrap(ctx)?;
 
     // Keep the ordinary fork path's Landlock ABI cache warm. Proxy-only
     // preparation already performs this probe, so this is a cheap cache read
     // there and preserves the pre-existing child-allocation mitigation for all
     // other Linux launches.
-    #[cfg(target_os = "linux")]
     let _ = Sandbox::detect_abi();
 
     // The regular and legacy pidfd paths still use libc fork and therefore
     // retain the conservative thread-count guard.  The CLONE_FILES path is
     // specifically allocation-free and lock-free in the child, so it supports
     // multithreaded embedders and the fd-churn stress case from its design.
-    #[cfg(target_os = "linux")]
     if ctx.prepared_proxy_filter.is_none() {
         let thread_count = get_thread_count()
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to check thread count: {}", e)))?;
@@ -493,8 +554,7 @@ pub fn sandboxed_exec(
         }
     }
 
-    #[cfg(target_os = "linux")]
-    let proxy_supervisor_pair = create_proxy_supervisor_pair(&ctx)?;
+    let proxy_supervisor_pair = create_proxy_supervisor_pair(ctx)?;
 
     // Create pipes for stdout and stderr
     let stdout_pipe = create_pipe()?;
@@ -510,16 +570,7 @@ pub fn sandboxed_exec(
     };
 
     // Release the GIL during fork+wait so other Python threads can proceed
-    py.detach(|| {
-        #[cfg(target_os = "linux")]
-        {
-            do_fork_sandbox_exec(&mut ctx, &stdout_pipe, &stderr_pipe, proxy_supervisor_pair)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            do_fork_sandbox_exec(&mut ctx, &stdout_pipe, &stderr_pipe)
-        }
-    })
+    py.detach(|| do_fork_sandbox_exec(ctx, &stdout_pipe, &stderr_pipe, proxy_supervisor_pair))
 }
 
 /// Prepare all data needed for fork+exec while allocation is safe.
@@ -535,8 +586,8 @@ fn prepare_fork_context(
     max_cpu_seconds: Option<u64>,
     max_file_size_bytes: Option<u64>,
     max_open_files: Option<u64>,
-    uid: Option<u32>,
-    gid: Option<u32>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] uid: Option<u32>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] gid: Option<u32>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     enforcement_mode: EnforcementMode,
 ) -> PyResult<ForkContext> {
@@ -584,7 +635,9 @@ fn prepare_fork_context(
         max_cpu_seconds,
         max_file_size_bytes,
         max_open_files,
+        #[cfg(target_os = "linux")]
         uid,
+        #[cfg(target_os = "linux")]
         gid,
         #[cfg(target_os = "linux")]
         enforcement_mode,
@@ -801,6 +854,7 @@ fn display_env_key(key: &[u8]) -> String {
 }
 
 /// Create a pipe, returning a PipeFds struct.
+#[cfg(target_os = "linux")]
 fn create_pipe() -> PyResult<PipeFds> {
     let mut fds = [0i32; 2];
 
@@ -851,6 +905,7 @@ fn create_pipe() -> PyResult<PipeFds> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn set_cloexec(fd: i32) -> IoResult<()> {
     // SAFETY: fcntl() is safe for a valid fd and does not take ownership.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -867,6 +922,7 @@ fn set_cloexec(fd: i32) -> IoResult<()> {
 }
 
 /// Fork, apply sandbox in child, exec command, capture output in parent.
+#[cfg(target_os = "linux")]
 fn do_fork_sandbox_exec(
     ctx: &mut ForkContext,
     stdout_pipe: &PipeFds,
@@ -1694,6 +1750,7 @@ fn child_die_raw(message: &'static [u8], code: i32) -> ! {
 
 /// Child process: set up pipes, apply sandbox, chdir, exec.
 /// This function never returns.
+#[cfg(target_os = "linux")]
 fn child_process(
     ctx: &ForkContext,
     argv_ptrs: &[*const libc::c_char],
@@ -1734,10 +1791,7 @@ fn child_process(
         libc::close(stderr_pipe.write_fd);
     }
 
-    #[cfg(target_os = "linux")]
     let keep_fds: Vec<i32> = proxy_child_fd.into_iter().collect();
-    #[cfg(not(target_os = "linux"))]
-    let keep_fds: Vec<i32> = Vec::new();
 
     if let Err(e) = close_untrusted_fds(&keep_fds) {
         child_die(&format!(
@@ -1789,13 +1843,6 @@ fn child_process(
                 }
             }
             Err(e) => child_die(&format!("nono: sandbox apply failed: {}\n", e)),
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        if let Err(e) = Sandbox::apply_auto(&ctx.caps) {
-            child_die(&format!("nono: sandbox apply failed: {}\n", e));
         }
     }
 
@@ -1928,6 +1975,7 @@ fn read_exact_raw(fd: i32, buf: &mut [u8]) -> IoResult<()> {
 /// Open descriptors are capabilities: a sandbox cannot revoke access that was
 /// already represented by an fd before `Sandbox::apply()`. This must run after
 /// stdout/stderr are wired to the capture pipes and before applying the sandbox.
+#[cfg(target_os = "linux")]
 fn close_untrusted_fds(keep_fds: &[i32]) -> IoResult<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1952,6 +2000,7 @@ fn close_range_from(first_fd: u32) -> IoResult<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn close_fds_by_rlimit(first_fd: i32, keep_fds: &[i32]) {
     let max_fd = open_fd_limit();
     for fd in first_fd..max_fd {
@@ -1965,6 +2014,7 @@ fn close_fds_by_rlimit(first_fd: i32, keep_fds: &[i32]) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn open_fd_limit() -> i32 {
     let mut rlimit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit initializes the provided rlimit on success.
@@ -1986,6 +2036,7 @@ fn open_fd_limit() -> i32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn set_own_process_group() {
     // SAFETY: setpgid(0, 0) affects only the current child process.
     unsafe {
@@ -1993,6 +2044,7 @@ fn set_own_process_group() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn set_child_process_group(child_pid: i32) {
     // SAFETY: setpgid(child, child) is allowed while the child is still ours
     // and has not performed an exec that prevents the parent-side update. This
@@ -2008,6 +2060,7 @@ fn set_child_process_group(child_pid: i32) {
 /// Each cap sets both the soft and hard limit to the requested value. Returns a
 /// human-readable error string identifying which limit failed (the child cannot
 /// propagate a `PyErr` back to the parent).
+#[cfg(target_os = "linux")]
 fn apply_resource_limits(ctx: &ForkContext) -> Result<(), String> {
     if let Some(v) = ctx.max_cpu_seconds {
         set_rlimit(libc::RLIMIT_CPU, v).map_err(|e| format!("max_cpu_seconds: {}", e))?;
@@ -2036,6 +2089,7 @@ fn apply_resource_limits(ctx: &ForkContext) -> Result<(), String> {
 /// Order matters: drop the group first, then the user. Once you give up the
 /// powerful user you also lose the right to change groups, so doing it the other
 /// way around would leave the group half-changed.
+#[cfg(target_os = "linux")]
 fn drop_privileges(uid: Option<u32>, gid: Option<u32>) -> Result<(), String> {
     // Nothing requested — leave the child's identity untouched.
     if uid.is_none() && gid.is_none() {
@@ -2056,6 +2110,7 @@ fn drop_privileges(uid: Option<u32>, gid: Option<u32>) -> Result<(), String> {
 
 /// Drop every "extra" group the parent belonged to so the child can't ride in
 /// on the parent's group memberships. Must run while still privileged.
+#[cfg(target_os = "linux")]
 fn forget_inherited_groups() -> Result<(), String> {
     // SAFETY: setgroups(0, NULL) clears the supplementary group list for this
     // process only and touches nothing else.
@@ -2068,6 +2123,7 @@ fn forget_inherited_groups() -> Result<(), String> {
 /// Switch the child to group `gid`, then read the identity back to make sure it
 /// actually changed. We don't trust "the call returned success" alone — if the
 /// group didn't fully change we abort instead of running with the wrong group.
+#[cfg(target_os = "linux")]
 fn switch_group(gid: u32) -> Result<(), String> {
     // SAFETY: setgid changes only this process's group identity.
     if unsafe { libc::setgid(gid as libc::gid_t) } != 0 {
@@ -2089,6 +2145,7 @@ fn switch_group(gid: u32) -> Result<(), String> {
 /// Switch the child to user `uid`, then read it back to confirm. Same paranoia
 /// as switch_group: a successful-looking call that didn't really drop the user
 /// would leave the child with the parent's power, so we verify and abort if not.
+#[cfg(target_os = "linux")]
 fn switch_user(uid: u32) -> Result<(), String> {
     // SAFETY: setuid changes only this process's user identity.
     if unsafe { libc::setuid(uid as libc::uid_t) } != 0 {
@@ -2107,6 +2164,7 @@ fn switch_user(uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn set_nonblocking(fd: i32) -> IoResult<()> {
     // SAFETY: fcntl() is safe for a valid fd and does not take ownership.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -2122,6 +2180,7 @@ fn set_nonblocking(fd: i32) -> IoResult<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn read_pipe_until_eof_or_cancel(fd: i32, cancel: Arc<AtomicBool>) -> IoResult<Vec<u8>> {
     // SAFETY: This thread owns the read fd passed by the parent.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
@@ -2150,6 +2209,7 @@ fn read_pipe_until_eof_or_cancel(fd: i32, cancel: Arc<AtomicBool>) -> IoResult<V
     }
 }
 
+#[cfg(target_os = "linux")]
 fn poll_readable(fd: i32, timeout: Duration) -> IoResult<()> {
     let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
     loop {
@@ -2172,6 +2232,7 @@ fn poll_readable(fd: i32, timeout: Duration) -> IoResult<()> {
 }
 
 /// Parent process: close write ends, read output, wait for child.
+#[cfg(target_os = "linux")]
 fn parent_process(
     child_pid: i32,
     stdout_pipe: &PipeFds,
@@ -2240,19 +2301,7 @@ fn parent_process(
 
     let stdout_buf = stdout_handle.join().unwrap_or_default();
     let stderr_buf = stderr_handle.join().unwrap_or_default();
-    let session_report = crate::diagnostic::build_session_report_from_exec(
-        exit_code,
-        &stderr_buf,
-        ctx.cwd.as_deref(),
-        &ctx.caps,
-    );
-
-    Ok(ExecResult {
-        stdout: stdout_buf,
-        stderr: stderr_buf,
-        exit_code,
-        session_report,
-    })
+    Ok(ExecResult::new(exit_code, stdout_buf, stderr_buf, ctx))
 }
 
 #[cfg(target_os = "linux")]
@@ -2273,6 +2322,7 @@ fn create_proxy_supervisor(
 
 /// Wait for child process, with optional timeout.
 /// Returns the exit code, or -signal_number if killed by signal.
+#[cfg(target_os = "linux")]
 fn wait_for_child(
     child_pid: i32,
     timeout_secs: Option<f64>,
@@ -2285,10 +2335,7 @@ fn wait_for_child(
     // first trapped syscall (and the notify fd handshake itself) would then
     // wedge forever. Poll whenever there is a supervisor to service, not
     // only when a timeout deadline exists.
-    #[cfg(target_os = "linux")]
     let must_poll = deadline.is_some() || proxy_supervisor.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let must_poll = deadline.is_some();
 
     loop {
         #[cfg(target_os = "linux")]
@@ -2351,6 +2398,7 @@ fn wait_for_child(
     }
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn kill_process_group_or_child(child_pid: i32) {
     // Negative pid targets the process group whose id is child_pid. If the
     // process-group setup raced or failed, fall back to the direct child.

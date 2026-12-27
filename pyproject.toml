@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1,<2"]
+requires = ["maturin>=1.17,<2"]
 build-backend = "maturin"
 
 [project]
@@ -43,13 +43,15 @@ dev = [
     "pytest>=8",
     "mypy>=1.10",
     "ruff>=0.4",
-    "maturin>=1.13.2",
+    "maturin>=1.17",
 ]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
 python-source = "python"
 module-name = "nono_py._nono_py"
+include = [{ path = "nono-py-supervisor", from = "out-dir", to = "nono_py/_bin/" }]
+exclude = [{ path = "python/nono_py/_bin/**", format = "sdist" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -94,7 +96,7 @@ known-first-party = ["nono_py"]
 
 [dependency-groups]
 dev = [
-    "maturin>=1.13.2",
+    "maturin>=1.17",
     "pytest>=8",
     "mypy>=1.10",
     "ruff>=0.4",
