@@ -243,13 +243,20 @@ fn closed_input_process() {
     // SAFETY: nothing else in this process uses standard input.
     unsafe { libc::close(0) };
     let ready = dir.path("ready");
-    let script = format!("touch {}; cat; sleep 2; echo first", ready.display());
+    let release = dir.path("release");
+    let script = format!(
+        "touch {}; cat; until [ -e {} ]; do sleep 0.05; done; echo first",
+        ready.display(),
+        release.display()
+    );
+    // The timeout of the request ends the first command if the second one fails.
     let request = shell(&script, &dir.0);
     let first = thread::spawn(move || execute(supervisor(), request).unwrap());
     wait_for("the first command", || ready.exists());
     // The second command must not receive a descriptor of the first as its input.
     let second = execute(supervisor(), shell("cat; echo second", &dir.0)).unwrap();
     assert!(!first.is_finished(), "the commands did not overlap");
+    fs::write(release, "").unwrap();
     assert_eq!(second.stdout, b"second\n");
     assert_eq!(first.join().unwrap().stdout, b"first\n");
 }
